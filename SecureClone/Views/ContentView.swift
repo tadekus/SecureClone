@@ -175,7 +175,16 @@ struct ContentView: View {
                     Text(settings.verificationMode.summary).font(.caption2).foregroundStyle(.secondary)
                 }
             }
-            Toggle("Verify each file while the next one copies (spreads drive load)", isOn: $settings.pipelinedVerify)
+            HStack(alignment: .top) {
+                Text("Read back").foregroundStyle(.secondary).frame(width: 70, alignment: .leading)
+                VStack(alignment: .leading, spacing: 3) {
+                    Picker("", selection: $settings.verifySchedule) {
+                        ForEach(VerifySchedule.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    .labelsHidden().pickerStyle(.segmented)
+                    Text(settings.verifySchedule.summary).font(.caption2).foregroundStyle(.secondary)
+                }
+            }
             Toggle("Keep Spotlight from indexing destination drives (.metadata_never_index)", isOn: $settings.preventSpotlight)
             Toggle("Auto-start when a card is inserted (uses the selected destinations)", isOn: $settings.autoStart)
             Toggle("Eject the card after it's verified", isOn: $settings.autoEject)

@@ -8,6 +8,24 @@
 import Foundation
 import Combine
 
+/// When the destination copies are read back.
+enum VerifySchedule: String, CaseIterable, Identifiable {
+    case perFolder = "After each folder"
+    case afterCopy = "After copy"
+    case whileCopying = "While copying"
+    var id: String { rawValue }
+    var summary: String {
+        switch self {
+        case .perFolder:
+            return "Copy a folder (reel) at full write speed, then read it back at full read speed. Best for SSDs and hard drives."
+        case .afterCopy:
+            return "Copy everything first, then verify everything."
+        case .whileCopying:
+            return "Read each file back while the next one copies. Only faster when the destinations are much faster than the card — never on hard drives or cheap SSDs."
+        }
+    }
+}
+
 @MainActor
 final class AppSettings: ObservableObject {
     @Published var project: String          { didSet { save() } }
@@ -22,8 +40,8 @@ final class AppSettings: ObservableObject {
     @Published var algorithm: HashAlgorithm { didSet { save() } }
     @Published var verificationMode: VerificationMode { didSet { save() } }
     @Published var copyAppleDouble: Bool    { didSet { save() } }
-    /// Verify each file as soon as it is written, while the next one copies.
-    @Published var pipelinedVerify: Bool    { didSet { save() } }
+    /// When verification reads the copies back (see VerifySchedule).
+    @Published var verifySchedule: VerifySchedule { didSet { save() } }
     /// Create `.metadata_never_index` on destination volumes so Spotlight
     /// doesn't index freshly written media while we read it back.
     @Published var preventSpotlight: Bool   { didSet { save() } }
@@ -57,7 +75,7 @@ final class AppSettings: ObservableObject {
         algorithm = HashAlgorithm(rawValue: d.string(forKey: "algorithm") ?? "") ?? .xxh64
         verificationMode = VerificationMode(rawValue: d.string(forKey: "verificationMode") ?? "") ?? .standard
         copyAppleDouble = d.bool(forKey: "copyAppleDouble")
-        pipelinedVerify = d.object(forKey: "pipelinedVerify") as? Bool ?? true
+        verifySchedule = VerifySchedule(rawValue: d.string(forKey: "verifySchedule") ?? "") ?? .perFolder
         preventSpotlight = d.object(forKey: "preventSpotlight") as? Bool ?? true
         allowSamePhysicalDisk = d.bool(forKey: "allowSamePhysicalDisk")
         writePDF = d.object(forKey: "writePDF") as? Bool ?? true
@@ -100,7 +118,7 @@ final class AppSettings: ObservableObject {
         d.set(algorithm.rawValue, forKey: "algorithm")
         d.set(verificationMode.rawValue, forKey: "verificationMode")
         d.set(copyAppleDouble, forKey: "copyAppleDouble")
-        d.set(pipelinedVerify, forKey: "pipelinedVerify"); d.set(preventSpotlight, forKey: "preventSpotlight")
+        d.set(verifySchedule.rawValue, forKey: "verifySchedule"); d.set(preventSpotlight, forKey: "preventSpotlight")
         d.set(allowSamePhysicalDisk, forKey: "allowSamePhysicalDisk")
         d.set(writePDF, forKey: "writePDF"); d.set(writeJSON, forKey: "writeJSON"); d.set(writeASCMHL, forKey: "writeASCMHL")
         d.set(notifications, forKey: "notifications"); d.set(checkUpdates, forKey: "checkUpdates")

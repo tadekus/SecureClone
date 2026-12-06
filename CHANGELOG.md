@@ -3,6 +3,37 @@
 All notable changes to SecureClone. The build number in the app
 (`v1.5 (42)`) is the GitHub Actions run that produced it.
 
+## 2.10 — 2026-12-06
+From a 768 GB ARRI offload to a single 1 TB USB SSD: full speed for the
+first ~330 GB, then ~50 MB/s for the rest.
+### Changed
+- **Verification now runs after each folder by default.** A reel folder is
+  copied at full write speed, then read back at full read speed, then the
+  next one starts. The 2.9 default (read each file back while the next one
+  copies) made the destination read and write at once, the slowest thing
+  you can ask of a cheap QLC SSD once its write cache is full and of any
+  hard drive. The new **Read back** option picks *After each folder*,
+  *After copy* or *While copying* (only for destinations much faster than
+  the card). Batches are at least 16 GB and at most 128 GB; each logs one
+  line with its speed per drive.
+- **Skip-identical reads each file once.** In Standard mode, a copy hashed
+  just now and matching the card counts as verified and isn't read again.
+  The card and the copies are hashed at the same time instead of one after
+  the other.
+### Added
+- **Write-cliff explanation**: when copy speed falls below 45 % of the job's
+  typical speed on two big files in a row, the log says once how far it
+  dropped, after how many GB, and why (SSD write cache full or overheating).
+- **Sustained write speed test**: keeps writing (up to 400 GB / 90 % of free
+  space) until the speed drops, and reports "X MB/s for the first N GB, then
+  Y MB/s". A 4 GB test only measures the cache.
+### Fixed
+- False "No data written for 15 s" warnings while skip-identical was hashing
+  big existing files, and while a folder was being verified.
+- Resume after pausing during verification switched the job back to
+  "Copying"; it now returns to the phase it was in.
+- Speed test free-space check uses the ExFAT-safe figure.
+
 ## 2.9 — 2026-11-08
 Sustained-throughput release, from a 700 GB T7-to-T7 field test where copy
 speed sagged late in the job and verification fell to 0 MB/s in cycles.

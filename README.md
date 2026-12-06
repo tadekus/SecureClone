@@ -20,14 +20,14 @@ offload tools, in a small open-source app they can build themselves.
 - **xxHash64** by default (MD5 / SHA-256 available), hashed on its own thread
   while reading — the hasher never slows the drives
 - Every destination is **independently re-read and verified** — by default
-  **pipelined**: each file is read back while the next one copies, so the
-  drives never face a huge write burst followed by a huge read burst; writes
-  are flushed to the physical disk before verification, so the OS cache can
-  never mask a bad write
-- **Stall detection** and **slow-file hints** in the log, and Spotlight kept
-  off destination drives (`.metadata_never_index`) — the usual causes of a
-  700 GB job slowing down late are made visible instead of leaving you with a
-  frozen ETA
+  **after each folder**: a reel is copied at full write speed, then read back
+  at full read speed, so the drive never reads and writes at once (the
+  slowest case for cheap SSDs and hard drives). *After copy* and *While
+  copying* are options. Writes are flushed to the physical disk before
+  verification, so the OS cache can never mask a bad write
+- **Stall detection**, **write-cliff explanation** and Spotlight kept off
+  destination drives (`.metadata_never_index`): when a 700 GB job slows down
+  late, the log says where and why
 - Source is never written to (except, optionally, a report folder after
   verification) and system cruft (`.DS_Store`, `._*`, Spotlight) is skipped
 
@@ -46,7 +46,8 @@ offload tools, in a small open-source app they can build themselves.
 - Summary sheet on completion with a clear **SAFE TO WIPE / DO NOT WIPE** verdict
 - **Verify-only mode**: re-hash a drive against any MHL on it
 - **Speed test**: read/write per drive (cache-busting), transfer matrix between
-  drives, real transfer measurement; read-only cards get a read test
+  drives, real transfer measurement; read-only cards get a read test; a
+  **sustained write** test finds where a drive's write cache runs out
 - **Shooting-day summary** across all cards; searchable, persisted **log**;
   **menu-bar** item that keeps jobs running with the window closed
 
@@ -114,7 +115,7 @@ workflow in `.github/workflows/build.yml` runs the same script on every push
 and publishes the app as a build artifact.
 
 ### Versioning
-- `VERSION` holds the marketing version (`1.5`). Bump it when releasing.
+- `VERSION` holds the marketing version (e.g. `2.10`). Bump it when releasing.
 - The build number is the GitHub Actions run number, stamped automatically.
 - The app shows `v1.5 (42)` in its header; reports record the same string.
 
@@ -134,9 +135,9 @@ Card ─► reader ──┼─► queue ─► writer thread ─► Drive B ─
 2. **Copy** — one reader thread streams 8 MB chunks, hashes them, and pushes
    each into a bounded queue per destination; each destination's writer thread
    drains its own queue. After each file, `fsync` and session checkpoint.
-3. **Verify** — as soon as a file is written, every destination's copy is
-   re-read from disk concurrently and compared to the source hash, while the
-   next file copies (or, optionally, all files after the copy phase).
+3. **Verify** — after each folder (or after the whole copy, or file by file
+   while copying), every destination's copy is re-read from disk — each drive
+   on its own thread — and compared to the source hash.
 4. **Metadata** — read from the verified copy (never the card): ALE › MXF ›
    AVFoundation › BWF › ImageIO.
 5. **Reports** written; summary shown.

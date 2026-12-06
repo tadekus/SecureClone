@@ -34,6 +34,15 @@ struct SpeedTestView: View {
             }
             .disabled(st.isRunning)
 
+            VStack(alignment: .leading, spacing: 2) {
+                Toggle("Sustained write — keep writing until the drive slows down (finds its cache size; up to 400 GB)",
+                       isOn: $st.sustained).toggleStyle(.checkbox)
+                Text("A short test only measures the drive's fast cache. Cheap SSDs drop to a fraction of that speed once it's full.")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+            .font(.caption)
+            .disabled(st.isRunning)
+
             HStack(spacing: 12) {
                 Toggle("Real transfer test from", isOn: $st.realTransfer).toggleStyle(.checkbox)
                 Picker("", selection: $st.transferSource) {

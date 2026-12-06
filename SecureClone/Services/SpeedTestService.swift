@@ -24,6 +24,20 @@ struct SpeedResult: Identifiable {
     var note: String? = nil
 }
 
+/// Result of a long write that looks for the drive's write-cache cliff.
+struct SustainedWriteResult {
+    var fastMBps: Double            // speed at the start (cache)
+    var sustainedMBps: Double?      // speed after the cliff, if one was found
+    var cliffAfterBytes: Int64?     // bytes written before the cliff
+    var writtenBytes: Int64
+    var summary: String {
+        if let after = cliffAfterBytes, let slow = sustainedMBps {
+            return "sustained write: \(SpeedTestViewModel.fmt(fastMBps)) for the first \(VolumeInfo.format(after)), then \(SpeedTestViewModel.fmt(slow))"
+        }
+        return "sustained write: \(SpeedTestViewModel.fmt(fastMBps)) for \(VolumeInfo.format(writtenBytes)), no slowdown"
+    }
+}
+
 struct TransferResult: Identifiable {
     let id = UUID()
     let from: VolumeInfo
@@ -88,6 +102,63 @@ enum SpeedTestService {
         try h.synchronize()
         let secs = Date().timeIntervalSince(start)
         return secs > 0 ? Double(written) / secs / 1_000_000 : 0
+    }
+
+    // MARK: - Sustained write
+
+    /// Write up to `maxBytes`, timing each 1 GB segment, and stop once the speed
+    /// has stayed below 60 % of the starting speed for 5 GB — the point where an
+    /// SSD's fast (SLC) write cache is full or it starts throttling.
+    static func testSustainedWrite(_ v: VolumeInfo, maxBytes: Int64, control: CloneControl,
+                                   progress: (Double) -> Void) throws -> SustainedWriteResult {
+        let url = tempURL(on: v)
+        defer { try? FileManager.default.removeItem(at: url) }
+        guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
+            throw NSError(domain: "SpeedTest", code: 1, userInfo: [NSLocalizedDescriptionKey: "Cannot create a file on \(v.name)"])
+        }
+        let h = try FileHandle(forWritingTo: url)
+        defer { try? h.close() }
+        noCache(h)
+        let segment: Int64 = 1_000_000_000
+        var written: Int64 = 0
+        var speeds: [Double] = []
+        var fast: Double = 0
+        var slowRun: [Double] = []
+        var cliffAt: Int64? = nil
+        var segStart = Date()
+        var segBytes: Int64 = 0
+        while written < maxBytes {
+            guard control.checkpoint() else { throw CloneEngineError.cancelled }
+            let n = Int(min(Int64(chunk), maxBytes - written))
+            try h.write(contentsOf: n == chunk ? payload : payload.prefix(n))
+            written += Int64(n); segBytes += Int64(n)
+            progress(Double(written) / Double(maxBytes))
+            if segBytes >= segment {
+                try h.synchronize()
+                let dt = Date().timeIntervalSince(segStart)
+                let mbps = dt > 0 ? Double(segBytes) / dt / 1_000_000 : 0
+                speeds.append(mbps)
+                segStart = Date(); segBytes = 0
+                if speeds.count == 3 { fast = speeds.sorted()[1] }
+                if speeds.count > 3 && fast > 0 {
+                    if mbps < 0.6 * fast {
+                        if slowRun.isEmpty { cliffAt = written - segment }
+                        slowRun.append(mbps)
+                        if slowRun.count >= 5 { break }
+                    } else {
+                        slowRun.removeAll(); cliffAt = nil
+                    }
+                }
+            }
+        }
+        try h.synchronize()
+        if fast == 0 { fast = speeds.isEmpty ? 0 : speeds.sorted()[speeds.count / 2] }
+        var r = SustainedWriteResult(fastMBps: fast, writtenBytes: written)
+        if slowRun.count >= 5, let c = cliffAt {
+            r.cliffAfterBytes = c
+            r.sustainedMBps = slowRun.sorted()[slowRun.count / 2]
+        }
+        return r
     }
 
     // MARK: - Read

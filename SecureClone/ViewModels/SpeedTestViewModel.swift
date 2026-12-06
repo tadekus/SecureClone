@@ -29,6 +29,9 @@ final class SpeedTestViewModel: ObservableObject {
     @Published var transferSource: VolumeInfo? = nil
     @Published var size: TestSize = .gb1
     @Published var realTransfer = true
+    /// Keep writing (up to 400 GB / 90 % of free space) until the drive's
+    /// write speed drops, to find its cache size and sustained speed.
+    @Published var sustained = false
 
     @Published var results: [SpeedResult] = []
     @Published var transfers: [TransferResult] = []
@@ -80,6 +83,7 @@ final class SpeedTestViewModel: ObservableObject {
         if let t = transferSource, selected.contains(t) { source = t }
         else { source = volumes.first(where: { $0.isRemovable }) }
         let doTransfer = realTransfer
+        let doSustained = sustained
         control = CloneControl()
         let control = self.control
         let reporter = Reporter(self)
@@ -93,7 +97,7 @@ final class SpeedTestViewModel: ObservableObject {
             for (i, v) in volumes.enumerated() {
                 if control.isCancelled { break }
                 let readOnly = results[i].readOnly
-                let free = v.availableCapacity
+                let free = CloneViewModel.freeSpace(on: v.url, fallback: v.availableCapacity)
 
                 // WRITE
                 if !readOnly {
@@ -115,6 +119,30 @@ final class SpeedTestViewModel: ObservableObject {
                     results[i].note = "Read-only — write test skipped"
                 }
                 if control.isCancelled { break }
+
+                // SUSTAINED WRITE (finds the write-cache cliff)
+                if doSustained && !readOnly {
+                    let budget = min(Int64(400) * 1_000_000_000, Int64(Double(free) * 0.9) - 10_000_000_000)
+                    if budget < 20_000_000_000 {
+                        results[i].note = (results[i].note.map { $0 + "; " } ?? "") + "not enough free space for a sustained test"
+                    } else {
+                        currentStep = "Sustained write to \(v.name) (up to \(VolumeInfo.format(budget)), stops at the first slowdown)…"
+                        stepProgress = 0
+                        let r = await Task.detached(priority: .userInitiated) { () -> Result<SustainedWriteResult, Error> in
+                            do { return .success(try SpeedTestService.testSustainedWrite(v, maxBytes: budget, control: control,
+                                                                                          progress: { p in reporter.report(p) })) }
+                            catch { return .failure(error) }
+                        }.value
+                        switch r {
+                        case .success(let res):
+                            results[i].note = (results[i].note.map { $0 + "; " } ?? "") + res.summary
+                            log.log("\(v.name) \(res.summary)", level: res.cliffAfterBytes == nil ? .info : .warn)
+                        case .failure(let e):
+                            if (e as? CloneEngineError) == nil { results[i].error = e.localizedDescription }
+                        }
+                    }
+                    if control.isCancelled { break }
+                }
 
                 // READ
                 currentStep = "Reading \(size.label) from \(v.name)…"

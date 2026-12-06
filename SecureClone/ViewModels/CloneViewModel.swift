@@ -404,15 +404,24 @@ final class CloneViewModel: ObservableObject {
 
     // MARK: - Controls
 
+    /// Phase to return to on Resume (copying or verifying).
+    private var stateBeforePause: JobState = .copying
+
+    /// Move the job to a phase, respecting a pause in progress.
+    private func enter(_ state: JobState, job j: CloneJob) {
+        if j.state == .paused { stateBeforePause = state } else { j.state = state }
+    }
+
     func pause() {
         guard let j = job, j.state == .copying || j.state == .verifying else { return }
+        stateBeforePause = j.state
         control.pause(); j.state = .paused
         log.log("⏸ Paused")
     }
 
     func resume() {
         guard let j = job, j.state == .paused else { return }
-        control.resume(); j.state = j.kind == .verifyOnly ? .verifying : .copying
+        control.resume(); j.state = j.kind == .verifyOnly ? .verifying : stateBeforePause
         log.log("▶ Resumed")
     }
 
@@ -445,6 +454,60 @@ final class CloneViewModel: ObservableObject {
 
     /// Free space that works on every file system. The "important usage"
     /// figure is APFS-only and reads as 0 on ExFAT / HFS+ / NTFS.
+    /// Verify one batch of copied files on all destinations (each drive on its
+    /// own thread), updating the per-drive rows as files finish, then log one
+    /// summary line. Pauses the copy phase while it runs.
+    private func verifyBatch(_ batch: [CopiedFile], label: String, job: CloneJob, roots: [URL],
+                             algorithm: HashAlgorithm, mode: VerificationMode, control: CloneControl,
+                             verifyProgress: ProgressThrottle, verifiedCounter: ProgressThrottle) async -> [FileCloneOutcome] {
+        guard !batch.isEmpty else { return [] }
+        let engine = self.engine
+        let previous = job.state
+        job.holdCopyStall = true
+        enter(.verifying, job: job)
+        job.currentFile = "verifying " + label
+        job.resetVerifySample()
+        if job.verifyStartedAt == nil { job.verifyStartedAt = Date() }
+        var sizes: [String: Int64] = [:]
+        for c in batch { sizes[c.source.relativePath] = c.source.size }
+        let sizeMap = sizes
+        let bytes = batch.reduce(Int64(0)) { $0 + $1.source.size }
+        let t0 = Date()
+        let outs = await Task.detached(priority: .userInitiated) {
+            engine.verify(copied: batch, destinationRoots: roots, algorithm: algorithm, mode: mode, control: control,
+                          onFileVerified: { [weak self] root, rel, ok in
+                              let size = sizeMap[rel] ?? 0
+                              Task { @MainActor [weak self] in
+                                  guard let self, let j = self.job, let i = roots.firstIndex(of: root),
+                                        i < j.destinationProgress.count else { return }
+                                  let dp = j.destinationProgress[i]
+                                  dp.verifiedBytes += size
+                                  if ok { dp.verifiedCount += 1 } else { dp.failed = true }
+                              }
+                          },
+                          onBytes: { verifyProgress.add(Int($0)) })
+        }.value
+        let secs = Date().timeIntervalSince(t0)
+        var failed = 0
+        for o in outs {
+            if o.allVerified { verifiedCounter.add(1); continue }
+            failed += 1
+            for (dp, root) in zip(job.destinationProgress, roots)
+                where o.verified[root] == false || o.byteCompareOK[root] == false { dp.failed = true }
+            log.log("✗ FAILED \(o.relativePath): \(Self.failureReason(o))", level: .error)
+        }
+        if !control.isCancelled {
+            let perDrive = secs > 0 ? Double(bytes) / secs / 1_000_000 : 0
+            let head = failed == 0 ? "✓ Verified \(label)" : "✗ \(label): \(failed) of \(outs.count) files FAILED"
+            log.log("\(head) — \(outs.count) files, \(VolumeInfo.format(bytes)) in \(CloneJob.formatDuration(secs)) (\(String(format: "%.0f", perDrive)) MB/s per drive)",
+                    level: failed == 0 ? .ok : .error)
+        }
+        if !control.isCancelled { enter(previous == .verifying ? .verifying : .copying, job: job) }
+        job.holdCopyStall = false
+        job.resetCopySample()
+        return outs
+    }
+
     static func failureReason(_ outcome: FileCloneOutcome) -> String {
         var why: [String] = []
         if outcome.verified.values.contains(false) { why.append("hash mismatch") }
@@ -593,7 +656,7 @@ final class CloneViewModel: ObservableObject {
                 var wasStalled = false
                 while !Task.isCancelled {
                     guard let self, let j = self.job else { break }
-                    if j.state != .paused {
+                    if j.state == .copying {
                         j.recordProgress(bytes: progress.snapshot())
                         if j.copyStalled != wasStalled {
                             wasStalled = j.copyStalled
@@ -609,6 +672,8 @@ final class CloneViewModel: ObservableObject {
             }
             defer { poller.cancel() }
 
+            let schedule: VerifySchedule = mode.hashes ? settings.verifySchedule : .afterCopy
+            let pipelined = schedule == .whileCopying
             // Verification progress (started now when pipelined, else after the copy).
             var passes = Int64(max(1, job.destinations.count))
             if mode.rereadsSource { passes += 1 }
@@ -621,7 +686,7 @@ final class CloneViewModel: ObservableObject {
                 var wasStalled = false
                 while !Task.isCancelled {
                     guard let self, let j = self.job else { break }
-                    if j.state != .paused {
+                    if j.state == .verifying || (j.state == .copying && pipelined) {
                         j.recordVerifyProgress(bytes: verifyProgress.snapshot())
                         if j.verifyStalled != wasStalled {
                             wasStalled = j.verifyStalled
@@ -637,8 +702,15 @@ final class CloneViewModel: ObservableObject {
             }
             defer { verifyPoller.cancel() }
 
-            let pipelined = settings.pipelinedVerify && mode.hashes
             var verifier: PipelinedVerifier? = nil
+            var collected: [FileCloneOutcome] = []      // pre-verified + batch outcomes
+            var pending: [CopiedFile] = []               // copied, not yet verified (batched schedules)
+            var pendingBytes: Int64 = 0
+            var pendingFolder = ""
+            let batchMin: Int64 = 16 * 1_000_000_000
+            let batchMax: Int64 = 128 * 1_000_000_000
+            func folderOf(_ rel: String) -> String { (rel as NSString).deletingLastPathComponent }
+
             if pipelined {
                 job.verifyStartedAt = Date()
                 verifier = PipelinedVerifier(
@@ -661,23 +733,48 @@ final class CloneViewModel: ObservableObject {
                             }
                         }
                     })
-                // Resumed / already-present files are verified first.
                 for c in copied { verifier?.submit(c) }
-                log.log("Pipelined verification on: each file is read back while the next one copies.")
+                log.log("Verification: while copying — each file is read back while the next one copies.")
+            } else {
+                // Resumed files form the first batch.
+                for c in copied { pending.append(c); pendingBytes += c.source.size }
+                pendingFolder = copied.last.map { folderOf($0.source.relativePath) } ?? ""
+                log.log(schedule == .perFolder
+                        ? "Verification: after each folder — copy at full write speed, then read back at full read speed."
+                        : "Verification: after the whole copy.")
             }
 
             // Slow-file hints: compare each file's copy speed with the running median.
             var speedSamples: [Double] = []
+            var bytesWrittenThisJob: Int64 = 0
+            var slowStreak = 0
+            var cliffExplained = false
 
             for file in files where !skip.contains(file.relativePath) {
                 if control.isCancelled { throw CloneEngineError.cancelled }
+
+                // Batch boundary: verify what's pending before starting a new folder.
+                if schedule == .perFolder, !pending.isEmpty {
+                    let newFolder = folderOf(file.relativePath) != pendingFolder
+                    if (newFolder && pendingBytes >= batchMin) || pendingBytes >= batchMax {
+                        let label = pendingFolder.isEmpty ? "card root" : (pendingFolder as NSString).lastPathComponent
+                        collected += await verifyBatch(pending, label: label, job: job, roots: destinationRoots,
+                                                       algorithm: algorithm, mode: mode, control: control,
+                                                       verifyProgress: verifyProgress, verifiedCounter: verifiedCounter)
+                        pending.removeAll(); pendingBytes = 0
+                        if control.isCancelled { throw CloneEngineError.cancelled }
+                    }
+                }
+
                 job.currentFile = file.relativePath
 
                 var result: CopiedFile? = nil
+                var preverified: FileCloneOutcome? = nil
 
                 // Skip-identical: every destination already has this file with the
-                // same size and either an MHL hash or (fallback) a freshly computed
-                // hash of the copy that matches the source's hash.
+                // same size and either an MHL hash or a freshly computed hash of the
+                // copy that matches the source's hash. Source and copies are hashed
+                // at the same time.
                 if settings.skipIdentical, mode.hashes {
                     let rel = file.relativePath
                     let size = file.size
@@ -689,21 +786,33 @@ final class CloneViewModel: ObservableObject {
                         return onDisk == size
                     }
                     if existsEverywhere {
-                        // Hash the source once; take each copy's hash from its MHL or compute it.
-                        let srcHash = try await Task.detached(priority: .userInitiated) {
-                            try ChecksumService.hash(fileAt: sourceURL, algorithm: algorithm)
-                        }.value
+                        job.holdCopyStall = true
                         var destHashes: [URL: String] = [:]
+                        var toHash: [(URL, URL)] = []
                         for root in destinationRoots {
                             if let k = knownSnapshot[root]?[rel], k.0 == nil || k.0 == size {
                                 destHashes[root] = k.1
                             } else {
-                                let f = root.appendingPathComponent(rel)
-                                destHashes[root] = (try? await Task.detached(priority: .userInitiated) {
-                                    try ChecksumService.hash(fileAt: f, algorithm: algorithm)
-                                }.value) ?? ""
+                                toHash.append((root, root.appendingPathComponent(rel)))
                             }
                         }
+                        let allFresh = toHash.count == destinationRoots.count
+                        let srcTask = Task.detached(priority: .userInitiated) {
+                            try ChecksumService.hash(fileAt: sourceURL, algorithm: algorithm)
+                        }
+                        let fresh = await withTaskGroup(of: (URL, String).self) { group -> [URL: String] in
+                            for item in toHash {
+                                let root = item.0, f = item.1
+                                group.addTask { (root, (try? ChecksumService.hash(fileAt: f, algorithm: algorithm)) ?? "") }
+                            }
+                            var out: [URL: String] = [:]
+                            for await pair in group { out[pair.0] = pair.1 }
+                            return out
+                        }
+                        for (root, h) in fresh { destHashes[root] = h }
+                        let srcHash: String
+                        do { srcHash = try await srcTask.value } catch { job.holdCopyStall = false; throw error }
+                        job.holdCopyStall = false
                         if destinationRoots.allSatisfy({ destHashes[$0] == srcHash }) {
                             var destFiles: [URL: URL] = [:]
                             for root in destinationRoots { destFiles[root] = root.appendingPathComponent(rel) }
@@ -711,7 +820,18 @@ final class CloneViewModel: ObservableObject {
                             job.skippedFileCount += 1
                             job.skippedBytes += size
                             progress.add(Int(size))
-                            log.log("= \(rel)  identical verified copy exists — skipped")
+                            // Standard mode: a copy hashed just now and matching the card IS verified.
+                            if allFresh && !mode.rereadsSource && !mode.byteCompare && !mode.secondHash {
+                                var ok: [URL: Bool] = [:]
+                                for root in destinationRoots { ok[root] = true }
+                                var o = FileCloneOutcome(relativePath: rel, size: size, modificationDate: file.modificationDate,
+                                                         sourceHash: srcHash, destinationHashes: destHashes, verified: ok)
+                                o.mode = mode
+                                preverified = o
+                                log.log("= \(rel)  identical copy exists — skipped, verified by re-hash")
+                            } else {
+                                log.log("= \(rel)  identical verified copy exists — skipped")
+                            }
                         }
                     }
                 }
@@ -723,23 +843,44 @@ final class CloneViewModel: ObservableObject {
                                             onChunk: { progress.add($0) })
                     }.value
                     result = r
+                    bytesWrittenThisJob += file.size
                     var line = "→ \(file.relativePath)  \(VolumeInfo.format(file.size)) in \(CloneJob.formatDuration(r.seconds)) (\(String(format: "%.0f", r.mbps)) MB/s)  [\(r.sourceHash)]"
                     var slow = false
                     if file.size >= 256 * 1024 * 1024, r.mbps > 0 {
                         if speedSamples.count >= 3 {
                             let median = speedSamples.sorted()[speedSamples.count / 2]
-                            if r.mbps < 0.4 * median {
+                            if r.mbps < 0.45 * median {
                                 slow = true
-                                line += "  ⚠ slow: \(String(format: "%.0f", 100 * r.mbps / median))% of the job's typical \(String(format: "%.0f", median)) MB/s — drive cache exhausted or throttling?"
+                                slowStreak += 1
+                                line += "  ⚠ slow (\(String(format: "%.0f", 100 * r.mbps / median))% of typical)"
+                            } else {
+                                slowStreak = 0
+                            }
+                            if slowStreak >= 2 && !cliffExplained {
+                                cliffExplained = true
+                                log.log(line, level: .warn)
+                                line = ""
+                                log.log("⚠ Write speed dropped from ~\(String(format: "%.0f", median)) to ~\(String(format: "%.0f", r.mbps)) MB/s after \(VolumeInfo.format(bytesWrittenThisJob)) written in this job. That's what an SSD does when its fast write cache is full (cheap QLC drives cache about a quarter to a third of their free space) or when it overheats: it now writes at its native speed. The copy can't speed this up; a drive with a higher sustained write speed can. Speed test → \"Sustained write\" measures where a drive's cliff is.", level: .warn)
                             }
                         }
-                        speedSamples.append(r.mbps)
+                        if !slow { speedSamples.append(r.mbps) }
                     }
-                    log.log(line, level: slow ? .warn : .info)
+                    if !line.isEmpty { log.log(line, level: slow ? .warn : .info) }
                 }
                 guard let done = result else { continue }
                 copied.append(done)
-                verifier?.submit(done)
+                if let o = preverified {
+                    collected.append(o)
+                    verifiedCounter.add(1)
+                    verifyProgress.add(Int(file.size) * destinationRoots.count)
+                    for dp in job.destinationProgress { dp.verifiedBytes += file.size; dp.verifiedCount += 1 }
+                } else if let v = verifier {
+                    v.submit(done)
+                } else {
+                    if pending.isEmpty { pendingFolder = folderOf(file.relativePath) }
+                    pending.append(done); pendingBytes += file.size
+                    pendingFolder = folderOf(file.relativePath)
+                }
 
                 for dp in job.destinationProgress { dp.filesCompleted += 1; dp.bytesCompleted += file.size }
 
@@ -759,29 +900,31 @@ final class CloneViewModel: ObservableObject {
             if let start = job.copyStartedAt { job.elapsedSeconds = Date().timeIntervalSince(start) }
             log.log("Copy complete in \(job.elapsedText)"
                     + (job.skippedFileCount > 0 ? " (\(job.skippedFileCount) identical files skipped)" : "")
-                    + (pipelined ? ". Finishing verification of the remaining files…" : ". Verifying all destinations in parallel…"))
+                    + (pending.isEmpty && !pipelined ? "." : ". Verifying the remaining files…"))
 
-            // 4. VERIFY
-            job.state = .verifying
+            // 4. VERIFY (whatever is still outstanding)
+            enter(.verifying, job: job)
             job.currentFile = ""
             if job.verifyStartedAt == nil { job.verifyStartedAt = Date() }
             journal.phase = "verifying"; journal.updatedAt = Date(); ActiveRunStore.write(journal)
-            let outcomes: [FileCloneOutcome]
             if let v = verifier {
-                outcomes = await v.drain()
-            } else {
-                let copiedSnapshot = copied
-                outcomes = await Task.detached(priority: .userInitiated) {
-                    engine.verify(copied: copiedSnapshot, destinationRoots: destinationRoots,
-                                  algorithm: algorithm, mode: mode, control: control,
-                                  onFileVerified: { _, _, ok in if ok { verifiedCounter.add(1) } },
-                                  onBytes: { verifyProgress.add(Int($0)) })
-                }.value
+                collected += await v.drain()
+            } else if !pending.isEmpty {
+                let label = schedule == .afterCopy ? "all files" : ((pendingFolder as NSString).lastPathComponent)
+                collected += await verifyBatch(pending, label: label, job: job, roots: destinationRoots,
+                                               algorithm: algorithm, mode: mode, control: control,
+                                               verifyProgress: verifyProgress, verifiedCounter: verifiedCounter)
+                pending.removeAll()
             }
             journal.verifiedFiles = Int(verifiedCounter.snapshot()); journal.phase = "reporting"; ActiveRunStore.write(journal)
             verifyPoller.cancel()
             job.finishVerifyProgress()
             if control.isCancelled { throw CloneEngineError.cancelled }
+
+            // Back into card order for the reports.
+            var order: [String: Int] = [:]
+            for (i, f) in files.enumerated() { order[f.relativePath] = i }
+            let outcomes = collected.sorted { (order[$0.relativePath] ?? 0) < (order[$1.relativePath] ?? 0) }
 
             for outcome in outcomes {
                 var fr = FileResult(relativePath: outcome.relativePath, size: outcome.size)
@@ -790,17 +933,6 @@ final class CloneViewModel: ObservableObject {
                 fr.verified = outcome.verified
                 fr.fullyVerified = outcome.allVerified
                 job.fileResults.append(fr)
-                if !pipelined {
-                    for (dp, root) in zip(job.destinationProgress, destinationRoots) {
-                        if let ok = outcome.verified[root] {
-                            dp.verifiedBytes += outcome.size
-                            if ok { dp.verifiedCount += 1 } else { dp.failed = true }
-                        }
-                    }
-                    if !outcome.allVerified && mode.hashes {
-                        log.log("✗ FAILED \(outcome.relativePath): \(Self.failureReason(outcome))", level: .error)
-                    }
-                }
             }
 
             // 5. METADATA

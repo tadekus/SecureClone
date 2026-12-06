@@ -131,6 +131,18 @@ final class CloneJob: ObservableObject, Identifiable {
     private var copyLastAdvance: (Date, Int64)? = nil
     private var verifyLastAdvance: (Date, Int64)? = nil
     var copyStalled: Bool { copyStalledSeconds >= Self.stallThreshold }
+    /// Set while the copy loop is legitimately not writing (checking existing
+    /// files, verifying a folder) so the stall detector stays quiet.
+    var holdCopyStall = false
+
+    /// Forget the last speed sample, e.g. after a verify batch paused copying,
+    /// so the next speed reading isn't averaged over the pause.
+    func resetCopySample() {
+        lastSampleTime = nil; copyLastAdvance = nil; copyStalledSeconds = 0
+    }
+    func resetVerifySample() {
+        verifyLastSampleTime = nil; verifyLastAdvance = nil; verifyStalledSeconds = 0
+    }
     /// Verification only counts as stalled once it is the active phase; while
     /// copying, the pipelined verifier is simply waiting for the next file.
     var verifyStalled: Bool { verifyStalledSeconds >= Self.stallThreshold && state == .verifying }
@@ -215,7 +227,9 @@ final class CloneJob: ObservableObject, Identifiable {
         if let start = copyStartedAt {
             elapsedSeconds = now.timeIntervalSince(start)
         }
-        if let last = copyLastAdvance, last.1 == bytes {
+        if holdCopyStall {
+            copyLastAdvance = (now, bytes); copyStalledSeconds = 0
+        } else if let last = copyLastAdvance, last.1 == bytes {
             copyStalledSeconds = now.timeIntervalSince(last.0)
         } else {
             copyLastAdvance = (now, bytes); copyStalledSeconds = 0
