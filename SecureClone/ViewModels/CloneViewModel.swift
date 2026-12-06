@@ -626,13 +626,25 @@ final class CloneViewModel: ObservableObject {
             }
 
             // 2. BLOCKING free-space check
-            let remaining = files.filter { !skip.contains($0.relativePath) }.reduce(Int64(0)) { $0 + $1.size }
+            // Files already at the same path will be replaced, so their space
+            // comes back; allow one extra largest file for the temp-and-rename.
+            let toWrite = files.filter { !skip.contains($0.relativePath) }
+            let remaining = toWrite.reduce(Int64(0)) { $0 + $1.size }
+            let largest = toWrite.map { $0.size }.max() ?? 0
             for (dest, root) in zip(job.destinations, destinationRoots) {
                 let free = Self.freeSpace(on: dest.url, fallback: dest.availableCapacity)
-                _ = root
-                if free < remaining {
+                var replaced: Int64 = 0
+                for f in toWrite {
+                    let existing = root.appendingPathComponent(f.relativePath)
+                    if let n = (try? existing.resourceValues(forKeys: [.fileSizeKey]))?.fileSize { replaced += Int64(n) }
+                }
+                let needed = replaced > 0 ? max(0, remaining - replaced) + largest : remaining
+                if free < needed {
                     throw NSError(domain: "SecureClone", code: 1, userInfo: [NSLocalizedDescriptionKey:
-                        "Not enough space on \(dest.name): needs \(VolumeInfo.format(remaining)), has \(VolumeInfo.format(free)) — short by \(VolumeInfo.format(remaining - free))"])
+                        "Not enough space on \(dest.name): needs \(VolumeInfo.format(needed)), has \(VolumeInfo.format(free)) — short by \(VolumeInfo.format(needed - free))"])
+                }
+                if replaced > 0 {
+                    log.log("\(dest.name): \(VolumeInfo.format(replaced)) of earlier copies at the same paths will be replaced.")
                 }
             }
 
@@ -739,7 +751,8 @@ final class CloneViewModel: ObservableObject {
                 // Resumed files form the first batch.
                 for c in copied { pending.append(c); pendingBytes += c.source.size }
                 pendingFolder = copied.last.map { folderOf($0.source.relativePath) } ?? ""
-                log.log(schedule == .perFolder
+                log.log(!mode.hashes ? "Verification: none (Quick mode)."
+                        : schedule == .perFolder
                         ? "Verification: after each folder — copy at full write speed, then read back at full read speed."
                         : "Verification: after the whole copy.")
             }
@@ -748,6 +761,7 @@ final class CloneViewModel: ObservableObject {
             var speedSamples: [Double] = []
             var bytesWrittenThisJob: Int64 = 0
             var slowStreak = 0
+            var slowStartedAt: Int64 = 0
             var cliffExplained = false
 
             for file in files where !skip.contains(file.relativePath) {
@@ -851,6 +865,7 @@ final class CloneViewModel: ObservableObject {
                             let median = speedSamples.sorted()[speedSamples.count / 2]
                             if r.mbps < 0.45 * median {
                                 slow = true
+                                if slowStreak == 0 { slowStartedAt = bytesWrittenThisJob - file.size }
                                 slowStreak += 1
                                 line += "  ⚠ slow (\(String(format: "%.0f", 100 * r.mbps / median))% of typical)"
                             } else {
@@ -860,7 +875,7 @@ final class CloneViewModel: ObservableObject {
                                 cliffExplained = true
                                 log.log(line, level: .warn)
                                 line = ""
-                                log.log("⚠ Write speed dropped from ~\(String(format: "%.0f", median)) to ~\(String(format: "%.0f", r.mbps)) MB/s after \(VolumeInfo.format(bytesWrittenThisJob)) written in this job. That's what an SSD does when its fast write cache is full (cheap QLC drives cache about a quarter to a third of their free space) or when it overheats: it now writes at its native speed. The copy can't speed this up; a drive with a higher sustained write speed can. Speed test → \"Sustained write\" measures where a drive's cliff is.", level: .warn)
+                                log.log("⚠ Write speed dropped from ~\(String(format: "%.0f", median)) to ~\(String(format: "%.0f", r.mbps)) MB/s after \(VolumeInfo.format(slowStartedAt)) written in this job. That's what an SSD does when its fast write cache is full or when it overheats: it now writes at its native speed, and the copy can't speed this up. Cheap QLC drives cache about a quarter to a third of the space they *know* is free — files deleted from an ExFAT drive on a Mac still count as used, so after a big delete the cache can shrink to a few GB; erasing the drive in Disk Utility restores it. Speed test → \"Sustained write\" shows where a drive's cliff is.", level: .warn)
                             }
                         }
                         if !slow { speedSamples.append(r.mbps) }

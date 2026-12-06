@@ -3,6 +3,17 @@
 All notable changes to SecureClone. The build number in the app
 (`v1.5 (42)`) is the GitHub Actions run that produced it.
 
+## 2.11 — 2026-12-06
+### Fixed
+- Free-space check no longer refuses a re-copy of a card whose earlier
+  copies are still on the destination: files at the same path are replaced,
+  so only the difference (plus one file for the temp-and-rename) is needed.
+  The log says how much will be replaced.
+- The write-cliff line reports where the slowdown *started*, and explains
+  that files deleted from an ExFAT drive on a Mac still count as used by the
+  SSD (no TRIM), which shrinks its fast cache to a few GB until it's erased.
+- Quick mode logs "Verification: none" instead of "after the whole copy".
+
 ## 2.10 — 2026-12-06
 From a 768 GB ARRI offload to a single 1 TB USB SSD: full speed for the
 first ~330 GB, then ~50 MB/s for the rest.
