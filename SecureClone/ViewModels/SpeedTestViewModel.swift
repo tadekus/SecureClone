@@ -198,7 +198,7 @@ final class SpeedTestViewModel: ObservableObject {
         }
     }
 
-    static func fmt(_ mbps: Double) -> String {
+    nonisolated static func fmt(_ mbps: Double) -> String {
         mbps >= 1000 ? String(format: "%.2f GB/s", mbps / 1000) : String(format: "%.0f MB/s", mbps)
     }
 
